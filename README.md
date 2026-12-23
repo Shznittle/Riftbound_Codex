@@ -5,7 +5,7 @@
 
 ## Updating the meta
 1. Replace `codex-data.json` with a newer copy (Claude can make one).
-2. Make sure its `"version"` number is higher than the last one (it's a date: 20261115, then 20261123 and so on).
+2. Make sure its `"version"` number is higher than the last one (it's a date: the current file is 20261215; the next one would be 20261216 or later).
 3. Commit to the `main` branch.
 4. In the Codex, press **Update Meta**, then **Reload to apply**.
 
