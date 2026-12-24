@@ -903,7 +903,10 @@ const IMG = "https://cmsassets.rgpub.io/sanity/images/dsfx7636/game_data_live/";
 const LIMG = "codex-images/";
 let LOCAL_IMG = false;
 const cdnCard = (c, w) => `${IMG}${c.img}?accountingTag=RB&w=${w}`;
-const cardSrc = (c, w) => LOCAL_IMG && c.img ? `${LIMG}cards/${c.code}.png` : cdnCard(c, w);
+/* Dec 23: on claude.ai, Riot's image server is blocked, so card pictures can be stored inside the artifact (assets) with a small index (db).
+   IMG_MAP: card code (or "splash:<key>") -> stored asset id, served at /_blob/<id> on every device. */
+let IMG_MAP = {};
+const cardSrc = (c, w) => IMG_MAP[c.code] ? "/_blob/" + IMG_MAP[c.code] : (LOCAL_IMG && c.img ? `${LIMG}cards/${c.code}.png` : cdnCard(c, w));
 const DOMAINS = ["Fury","Calm","Mind","Body","Chaos","Order"];
 const DCOL = {Fury:"var(--fury)",Calm:"var(--calm)",Mind:"var(--mind)",Body:"var(--body)",Chaos:"var(--chaos)",Order:"var(--order)",Colorless:"var(--colorless)"};
 const TIER_ORDER = {"S":0,"1":1,"2":2,"3":3,"4":4,"":9};
@@ -912,6 +915,11 @@ const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt
 const store = { get(k,d){ try{ const v = localStorage.getItem(k); return v ? JSON.parse(v) : d; }catch(e){ return d; } }, set(k,v){ try{ localStorage.setItem(k, JSON.stringify(v)); return true; }catch(e){ return false; } } };
 const HKEY = "rbc.gameHistory", HMAX = 40;
 let gHist = store.get(HKEY, []), gHistView = false, gHistSel = null, gHistDel = null;
+/* Dec 23: full game logs are big, so history keeps the last 40 games in full. Every result is also kept in a small record with no log
+   (date, decks, winner, score, turns, mode, difficulty), so win rates and the Tournament record cover all games, not just the last 40. */
+const RKEY = "rbc.gameResults"; let gResults = store.get(RKEY, null);
+if (!Array.isArray(gResults)) gResults = gHist.map(h => resultOf(h)); // first run: start from the games already in history
+function resultOf(h){ return {id:h.id, at:h.at || 0, winner:h.winner, oppLegend:h.oppLegend, legend:h.legend, deck:h.deck, opp:h.opp, mode:h.mode, pts:h.pts || h.score || null, turns: h.turnsN ?? (typeof h.turns === "number" ? h.turns : null), tourn:!!h.tourn, depth:h.depth, depthName:h.depthName, smart:!!h.smart, smartCalls:h.smartCalls || 0, model:h.model || null}; }
 
 // ---------- data ----------
 const cards = DATA.cards.map(a => ({code:a[0],name:a[1],type:a[2],sup:a[3],rarity:a[4],dom:a[5],e:a[6],p:a[7],m:a[8],text:a[9],tags:a[10],img:a[11],set:a[12]}));
@@ -2135,7 +2143,7 @@ let pDir = null, pPerm = "none", pLastSaved = null, pMsg = "", pAccountDoc = nul
 function snapshotState(){
   return {app:"riftbound-codex", v:1, savedAt:new Date().toISOString(),
     saved:store.get("rbc.saved", {}), current:deck, active:store.get("rbc.active","__current"),
-    localGames: store.get(LKEY, []), askTurns:store.get("rbc.askTurns", []), gameHistory: gHist, mullLog:store.get("rbc.mullLog", []), mullLearned:store.get("rbc.mullLearned", {}), mullDismiss:store.get("rbc.mullDismiss", [])};
+    localGames: store.get(LKEY, []), askTurns:store.get("rbc.askTurns", []), gameHistory: gHist, mullLog:store.get("rbc.mullLog", []), mullLearned:store.get("rbc.mullLearned", {}), mullDismiss:store.get("rbc.mullDismiss", []), gameResults: gResults};
 }
 function applyState(st){
   if (!st || st.app !== "riftbound-codex") throw new Error("That file isn't a Riftbound Codex save.");
@@ -2148,6 +2156,7 @@ function applyState(st){
   if (Array.isArray(st.localGames)){ const have = new Set(localGames.map(g=>g.id)); localGames = localGames.concat(st.localGames.filter(g=>!have.has(g.id))); store.set(LKEY, localGames); }
   if (Array.isArray(st.gameHistory)){ const have = new Set(gHist.map(g => g.id)); gHist = gHist.concat(st.gameHistory.filter(g => g && !have.has(g.id))).sort((a,b) => a.at - b.at); saveHist(false); }
   if (Array.isArray(st.askTurns) && st.askTurns.length) { askTurns = st.askTurns; store.set("rbc.askTurns", askTurns); }
+  if (Array.isArray(st.gameResults)){ const have = new Set(gResults.map(g => g.id)); gResults = gResults.concat(st.gameResults.filter(g => g && !have.has(g.id))).sort((a, b) => (a.at || 0) - (b.at || 0)); store.set(RKEY, gResults); } // all-games record (Tournament record)
   if (Array.isArray(st.mullLog)){ const L = store.get("rbc.mullLog", []) || [], have = new Set(L.map(x => x.at)); store.set("rbc.mullLog", L.concat(st.mullLog.filter(x => x && !have.has(x.at))).sort((a,b) => a.at - b.at).slice(-400)); }
   if (st.mullLearned && typeof st.mullLearned === "object") store.set("rbc.mullLearned", Object.assign({}, st.mullLearned, store.get("rbc.mullLearned", {}) || {}));
   if (Array.isArray(st.mullDismiss)) store.set("rbc.mullDismiss", [...new Set([...(store.get("rbc.mullDismiss", []) || []), ...st.mullDismiss])]);
@@ -2165,15 +2174,62 @@ function imageList(){
 }
 function offlineHTML(){
   const n = imageList().length;
-  const st = LOCAL_IMG ? `<span class="pip ok"></span><span>Offline images are on: pictures load from the <b>codex-images</b> folder next to this file.</span>`
+  const st = HOSTED ? `<span class="pip ${Object.keys(IMG_MAP).length ? "ok" : "warn"}"></span><span>claude.ai blocks Riot's picture server, so card pictures show here only once they're stored in this Codex (a one-time upload, about ${n.toLocaleString()} images, roughly 100 MB).</span>`
+    : LOCAL_IMG ? `<span class="pip ok"></span><span>Offline images are on: pictures load from the <b>codex-images</b> folder next to this file.</span>`
     : `<span class="pip warn"></span><span>Card pictures and legend art load from Riot's servers. Save them into the Codex folder to work offline (about ${n.toLocaleString()} images, roughly 100 MB).</span>`;
   let act = "";
   if (imgJob.running) act = `<span class="mono">${imgJob.done + imgJob.skipped}/${imgJob.total}</span><progress max="${imgJob.total}" value="${imgJob.done + imgJob.skipped}"></progress><button class="btn sm" type="button" id="imgStop">Stop</button>`;
   else if (pMode === "folder" && pDir && pPerm === "granted") act = `<button class="btn sm ${LOCAL_IMG ? "" : "primary"}" type="button" id="imgSave">${LOCAL_IMG ? "Update saved images" : "Save images to this folder"}</button>`;
+  else if (HOSTED) act = imgStoreHTML();
   else if (!HOSTED) act = `<span class="muted" style="font-size:12px">Choose a folder above first (Chrome or Edge), or use a download script:</span>`;
   const scripts = HOSTED ? "" : `<button class="btn sm" type="button" id="imgScriptWin">Image script for Windows</button><button class="btn sm" type="button" id="imgScriptSh">Image script for Mac/Linux</button>`;
   return `<div class="offline-box">${st}${act}${(!imgJob.running && (imgJob.cors || pMode !== "folder" || !pDir)) ? scripts : ""}${imgJob.msg ? `<span class="${imgJob.failed ? "bad-t" : "ok-t"}" style="flex-basis:100%">${esc(imgJob.msg)}</span>` : ""}</div>`;
 }
+// ---------- card pictures stored in the artifact (claude.ai) ----------
+let IMG_NS = {assets:null, db:null, ready:false, job:null, usage:null};
+function imgStoreHTML(){
+  const want = imageList().length, have = Object.keys(IMG_MAP).length, J = IMG_NS.job;
+  if (J && J.running) return `<span class="mono">${J.done}/${J.total}</span><progress max="${J.total}" value="${J.done}"></progress><button class="btn sm" type="button" id="imgUpStop">Stop</button>`;
+  const msg = J && J.msg ? `<span class="${J.bad ? "bad-t" : "ok-t"}" style="flex-basis:100%">${esc(J.msg)}</span>` : "";
+  if (!IMG_NS.ready) return `<span class="muted" style="font-size:12px">Checking for card pictures stored in the Codex…</span>`;
+  const line = `<span style="flex-basis:100%">Card pictures stored in this Codex: <b>${have.toLocaleString()} of ${want.toLocaleString()}</b>${have ? " (they load on every device)" : ""}.</span>`;
+  if (!IMG_NS.assets) return line + `<span class="muted" style="font-size:12px;flex-basis:100%">Only the Codex's owner can add pictures here.</span>` + msg;
+  return line + `<label class="btn sm ${have < want ? "primary" : ""}" for="imgUpDir" style="cursor:pointer">${have ? "Add missing pictures" : "Upload pictures"} from your codex-images folder</label><input type="file" id="imgUpDir" webkitdirectory multiple accept="image/png,image/jpeg" hidden>`
+    + `<span class="muted" style="font-size:12px;flex-basis:100%">The downloaded Codex (Chrome or Edge) saves them: Choose a folder, then "Save images to this folder". Then pick that folder's <b>codex-images</b> folder here, once.</span>` + msg;
+}
+async function imgStoreInit(){
+  if (!HOSTED) return;
+  try { IMG_NS.db = await window.claude.use("db"); } catch (e) {}
+  try { IMG_NS.assets = await window.claude.use("assets"); } catch (e) {}
+  if (IMG_NS.db){ try { const q = await IMG_NS.db.collection("cardimg").get(); q.docs.forEach(d => Object.assign(IMG_MAP, (d.data() || {}).m || {})); } catch (e) {} }
+  IMG_NS.ready = true;
+  if (Object.keys(IMG_MAP).length){ themeFor = null; try { renderGrid(); renderDeck(); route(); } catch (e) {} }
+  renderPersist();
+}
+async function imgStoreUpload(files){
+  const A = IMG_NS.assets, D = IMG_NS.db; if (!A || !D || (IMG_NS.job && IMG_NS.job.running)) return;
+  const jobs = [];
+  for (const f of files){ const p = (f.webkitRelativePath || f.name).replace(/\\/g, "/");
+    let m = p.match(/(?:^|\/)cards\/([A-Za-z]+-[0-9A-Za-z]+)\.png$/i); if (m && !IMG_MAP[m[1]] && cards.some(c => c.code === m[1])){ jobs.push({key:m[1], doc:m[1].split("-")[0], f, type:"image/png"}); continue; }
+    m = p.match(/(?:^|\/)splash\/(.+)_0\.jpg$/i); if (m && !IMG_MAP["splash:" + m[1]]) jobs.push({key:"splash:" + m[1], doc:"splash", f, type:"image/jpeg"}); }
+  const J = IMG_NS.job = {running:true, done:0, total:jobs.length, msg:"", bad:false, stop:false};
+  if (!jobs.length){ J.running = false; J.msg = "No new pictures found there. Pick the codex-images folder (it has cards and splash folders inside)."; J.bad = true; renderPersist(); return; }
+  renderPersist(); const dirty = new Set();
+  const flush = async () => { for (const d of [...dirty]){ dirty.delete(d); const m = {}; Object.entries(IMG_MAP).forEach(([k, v]) => { if ((k.startsWith("splash:") ? "splash" : k.split("-")[0]) === d) m[k] = v; }); try { await D.doc("cardimg/" + d).set({m}); } catch (e) { J.msg = "Couldn't save the picture index (" + (e.code || e.message || e) + ")."; J.bad = true; } } };
+  for (const j of jobs){ if (J.stop) break;
+    let tries = 0;
+    while (true){ try { const r = await A.upload(j.f, {type:j.type}); IMG_MAP[j.key] = r.id; dirty.add(j.doc); break; }
+      catch (e) { const c = e && e.code;
+        if ((c === "rate_limited" || c === "store_unavailable") && tries++ < 3){ await new Promise(r => setTimeout(r, 2500 * tries)); continue; }
+        J.msg = c === "quota_or_state" ? "The Codex's file storage is full, so the rest weren't stored." : `Upload stopped (${c || e}).`; J.bad = true; J.stop = true; break; } }
+    J.done++; if (J.done % 25 === 0){ await flush(); renderPersist(); } }
+  await flush(); J.running = false;
+  if (!J.bad) J.msg = `Stored ${J.done} pictures. They now load on claude.ai on any device.`;
+  themeFor = null; try { renderGrid(); renderDeck(); route(); } catch (e) {} renderPersist();
+}
+document.addEventListener("change", e => { if (e.target.id === "imgUpDir" && e.target.files && e.target.files.length) imgStoreUpload([...e.target.files]); });
+document.addEventListener("click", e => { if (e.target.id === "imgUpStop" && IMG_NS.job) IMG_NS.job.stop = true; });
+setTimeout(() => { imgStoreInit(); }, 0);
 async function saveImagesToFolder(){
   if (imgJob.running || !pDir) return;
   const list = imageList(); imgJob = {running:true, done:0, total:list.length, skipped:0, failed:0, stop:false, msg:"", cors:false};
@@ -2283,6 +2339,7 @@ function renderPersist(){
     else if (pDir) h = `<span class="pip warn"></span><span>Your deck folder <b>${esc(pDir.name)}</b> needs permission again.</span><button class="btn sm primary" type="button" id="pReconnect">Reconnect folder</button>`;
     else h = `<span class="pip bad"></span><span>Decks are only in this browser and vanish if you clear its data.</span><button class="btn sm primary" type="button" id="pChoose">Choose a folder to save in</button>`;
   } else h = HOSTED ? `<span class="pip warn"></span><span>On this hosted page decks stay in this browser. Download a backup file to keep them, or use the downloaded HTML file in Chrome or Edge to save to a folder.</span><button class="btn sm" type="button" id="pDownload">Download backup</button>` : `<span class="pip warn"></span><span>This browser can't save to a folder automatically (Chrome or Edge can). Back up your decks to a file and load it next time.</span><button class="btn sm" type="button" id="pDownload">Download backup</button>`;
+  if (pMode === "folder") h += `<button class="btn sm" type="button" id="pDownload">Download backup</button>`; // Dec 23: folder mode hid the download, which is how you move decks to the claude.ai copy
   h += `<label class="btn sm" for="pLoadFile" style="cursor:pointer">Load backup file</label><input type="file" id="pLoadFile" accept=".json,application/json" hidden>`;
   el.innerHTML = h + (pMsg ? `<span class="bad-t" style="flex-basis:100%">${esc(pMsg)}</span>` : "") + offlineHTML();
 }
@@ -2766,7 +2823,7 @@ new MutationObserver(ms => { ms.forEach(m => { if (m.type === "characterData") l
 const DD_KEY = {"Kai'Sa":"Kaisa","K'Sante":"KSante","Kha'Zix":"Khazix","Rek'Sai":"RekSai","Kog'Maw":"KogMaw","LeBlanc":"Leblanc","Renata Glasc":"Renata","Wukong":"MonkeyKing"};
 const ddKey = champ => DD_KEY[champ] || champ.replace(/[^A-Za-z]/g,"");
 const cdnSplash = champ => `https://ddragon.leagueoflegends.com/cdn/img/champion/splash/${ddKey(champ)}_0.jpg`;
-const splashUrl = champ => LOCAL_IMG ? `${LIMG}splash/${ddKey(champ)}_0.jpg` : cdnSplash(champ);
+const splashUrl = champ => IMG_MAP["splash:" + ddKey(champ)] ? "/_blob/" + IMG_MAP["splash:" + ddKey(champ)] : (LOCAL_IMG ? `${LIMG}splash/${ddKey(champ)}_0.jpg` : cdnSplash(champ));
 let themeFor = null, themeArt = null, artOn = store.get("rbc.art", true);
 function applyTheme(){
   const l = legByCode(activeDeck().d.legend);
@@ -3772,7 +3829,9 @@ function engineCheck(where){
   return out;
 }
 async function finishTurn(side){
-  const p = G.players[side]; if (!G._sim) p.look = null; if (side === "me") coachMoveEnd();
+  const p = G.players[side]; if (!G._sim) p.look = null;
+  // behavior reading: ending your turn with 2+ runes ready and cards in hand usually means you're holding something for the other turn
+  if (!G._sim){ const R0 = p.read = p.read || {}; const open = readyRunes(side); R0.openEnd = open >= 2 && p.hand.length ? {ts:G.turnStamp, n:open} : null; if (R0.openEnd) R0.openN = (R0.openN || 0) + 1; R0.turns = (R0.turns || 0) + 1; } if (side === "me") coachMoveEnd();
   await abEndTurn(side); if (G.winner) return renderGame();
   await sbaDeaths("late"); if (G.winner) return renderGame();
   engineCheck(`end of ${side === "me" ? "your" : CN(side) + "'s"} turn`);
@@ -6932,7 +6991,10 @@ const SMART = {note:null, status:"", calls:0, ok:0, fails:0, inTok:0, outTok:0, 
 // Authorization: Bearer is the documented header (x-api-key is the legacy one); a key that isn't scoped to one workspace also needs anthropic-workspace-id
 function smartHeaders(){ const h = {"content-type":"application/json", "authorization":"Bearer " + gSmart.key, "anthropic-version":"2023-06-01", "anthropic-dangerous-direct-browser-access":"true"}; if (gSmart.ws) h["anthropic-workspace-id"] = gSmart.ws; return h; }
 function smartSave(){ store.set("rbc.smart", gSmart); }
-function smartTransport(){ return gSmart.key ? "key" : (sampleNS ? "page" : ""); }
+/* Dec 23: Ryan's games logged "Your credit balance is too low" on every call: a saved API key with no credit was used instead of his Claude plan.
+   If the key fails for billing or authentication and this page has Claude access (claude.ai), it switches to the page for the rest of the session. */
+let SMART_KEYBAD = "";
+function smartTransport(){ return gSmart.key && !(SMART_KEYBAD && sampleNS) ? "key" : (sampleNS ? "page" : (gSmart.key ? "key" : "")); }
 function smartActive(side){ return !!(gSmart.on && G && !G._sim && !G.multi && side && side !== "me" && smartTransport() && !SMART.dead); }
 function smartCardLine(c){ return `${c.name} [${c.type}${c.e != null || c.p ? ", " + ePw({e:c.e || 0, p:c.p || 0, doms:domsOf(c)}) : ""}${c.m != null ? ", " + c.m + " might" : ""}]: ${String(c.text || "").replace(/\s+/g, " ").replace(/\([^)]{0,140}\)/g, "").slice(0, 260)}`; }
 function smartSystem(side){
@@ -6979,6 +7041,9 @@ async function smartCall(side, kind, user, tool, opt = {}){
       let r; try { r = await fetch("https://api.anthropic.com/v1/messages", {method:"POST", signal:ctl.signal, headers:smartHeaders(),
         body:JSON.stringify({model:gSmart.model, max_tokens:800, system:[{type:"text", text:sys, cache_control:{type:"ephemeral"}}], tools:[tool], tool_choice:SMART.autoTool ? {type:"auto"} : {type:"tool", name:tool.name}, messages:[{role:"user", content:SMART.autoTool ? user + `\n\nAnswer by calling the ${tool.name} tool.` : user}]})}); } finally { clearTimeout(tm); }
       if (!r.ok){ const body = await r.text().catch(() => "");
+        if ((/credit balance|billing|insufficient/i.test(body) || r.status === 401 || r.status === 403) && sampleNS && !opt.retried){ SMART_KEYBAD = r.status === 401 || r.status === 403 ? "the key was rejected" : "the key has no API credit"; SMART.calls--;
+          glog(`Smart Opponent: your saved API key can't be used (${SMART_KEYBAD}), so it uses your Claude plan through this page instead (no per-move charge). Clear the API key box to make this permanent.`, {why:"On claude.ai the Codex can reach Claude through your plan; a key is only needed in a downloaded copy.", kind:"warn"});
+          return await smartCall(side, kind, user, tool, Object.assign({}, opt, {retried:true})); }
         /* some models refuse a forced tool_choice ("type tool and any are not supported"): switch to auto for the rest of the session and ask again once */
         if (r.status === 400 && /tool_choice/i.test(body) && !SMART.autoTool && !opt.retried){ SMART.autoTool = true; SMART.calls--; glog(`Smart Opponent: ${gSmart.model} doesn't accept a forced tool choice; asking it to call the tool instead.`, {why:"Anthropic API: tool_choice type \"tool\"/\"any\" isn't supported by every model; \"auto\" with an instruction to call the tool works on all of them."}); return smartCall(side, kind, user, tool, {retried:true}); }
         throw {http:r.status, body}; }
@@ -7141,7 +7206,7 @@ async function fightExec(side, b, o){
   return true; }
 function optGuideHTML(){ return `<details class="kwlist" style="margin-top:6px"><summary>What these options do</summary><ul>
   <li><b>Computer plays</b>: the deck and list the computer uses (meta lists from the Codex guides).</li>
-  <li><b>Difficulty</b>: how far ahead the computer thinks. <i>Easy</i>: the old engine, scores each play on its own. <i>Normal</i>: before its turn it plays out several turn plans on copies of the game and keeps the best one. <i>Hard</i>: also plays out your likely reply turn for each plan. <i>Expert</i>: more plans. Your hidden cards are always guesses from your deck's meta lists; it never sees your real hand. Runs in your browser: free.</li>
+  <li><b>Difficulty</b>: how hard the computer thinks. <i>Easy</i>: the old engine, scores each play on its own. <i>Normal</i>: at each close choice (which card to play, whether to stop, how to split its attack) it plays out its top 3 options on copies of the game through your reply turn and keeps the best. <i>Hard</i>: top 4, more guesses of your hand, and also plays its own next turn. <i>Expert</i>: top 5 and the most guesses. Your hidden cards are always guesses from your deck's meta lists; it never sees your real hand. Runs in your browser: free. In computer-vs-computer tests every search level beats Easy about 60/40.</li>
   <li><b>Tournament mode</b>: no undo, rewind, take-back or score edits, and the result counts toward your record by difficulty (shown under the buttons). Use it to measure how good the computer really is.</li>
   <li><b>Smart Opponent</b>: Claude picks the computer's plays and attacks from the engine's legal moves; the engine stays the referee and plays anything Claude can't. On claude.ai it uses your Claude plan (no key, no per-move charge, counts toward usage); in a downloaded copy it needs an API key (paid per use).</li>
   <li><b>Showdowns: Claude / engine</b>: who picks the computer's cards inside showdowns (reactions, tricks, which unit to protect). Claude = better fights, more calls. Engine = Claude only plans the turn.</li>
@@ -7170,8 +7235,8 @@ function smartPanelHTML(){
   <div id="gSmartNote">${smartNoteHTML()}</div>
   <p class="muted"><b>API key:</b> create one at platform.claude.com → Settings → API keys → Create key (it starts with sk-ant-), paste it here and click Save key or Test. The key needs credits on that account (Settings → Billing). <b>Workspace id:</b> leave it empty unless Test says the key needs a workspace; then either make a new key scoped to a workspace (simplest) or copy the id (starts with wrkspc_) from Settings → Workspaces.</p>
   <p class="muted">Claude picks the computer's plays, attacks and showdown cards from the engine's legal options (the engine stays the referee and plays any decision Claude can't make). It sees only what the computer may know. Your key stays in this browser (local storage) and goes only to api.anthropic.com; you pay per use on your Anthropic account. Calls this session: ${SMART.calls} (${SMART.ok} ok, ${SMART.fails} fell back); tokens in ${SMART.inTok} (+${SMART.cacheRead} from cache), out ${SMART.outTok}. ${tr === "page" ? `On claude.ai there's no API key and no per-move charge: each call counts toward your Claude plan's usage. Games with Smart Opponent so far: ${smartGames()}; average calls per game: ${smartAvg()}.` : ""}</p></details>`; }
-function smartGames(){ return gHist.filter(h => h.smart).length; }
-function smartAvg(){ const g = gHist.filter(h => h.smart && h.smartCalls); return g.length ? Math.round(g.reduce((s, h) => s + h.smartCalls, 0) / g.length) : "not measured yet"; }
+function smartGames(){ return gResults.filter(h => h.smart).length; }
+function smartAvg(){ const g = gResults.filter(h => h.smart && h.smartCalls); return g.length ? Math.round(g.reduce((s, h) => s + h.smartCalls, 0) / g.length) : "not measured yet"; }
 // Smart Opponent messages show in its own panel (the game's flag bar only exists once a game is on the table)
 function smartNoteHTML(){ const n = SMART.note; return n ? `<p class="${n.bad ? "bad-t" : n.ok ? "ok-t" : "muted"}" role="status" style="margin:.3em 0"><b>${n.bad ? "Problem" : n.ok ? "OK" : "…"}</b> ${esc(n.msg)}</p>` : ""; }
 function smartNote(msg, kind){ SMART.note = {msg, bad:kind === "bad", ok:kind === "ok"}; const el = $("#gSmartNote"); if (el) el.innerHTML = smartNoteHTML(); }
@@ -7860,7 +7925,10 @@ async function humanShowdownAct(b, att, def){
   const all = opts.concat([{id:"t:table", label:"Use an ability on the table (unit, gear, legend or runes), then pass Focus back"}]);
   const empty = !b.units.some(u => isFoe(att, u.ctrl));
   const pick = await ask("me", {title:`Showdown at ${cnm(b.code)}: you have Focus. ${empty ? (att === "me" ? `You moved in with ${mine} might and no enemy units are there; you conquer it if everyone passes` : `${CNU(att)} moved in with ${theirs} might and you have no units there; it conquers this battlefield if everyone passes`) : `${att === "me" ? "You're attacking" : "You're defending"} with ${mine} might against ${theirs}`}. ${opts.length ? "Play an Action or Reaction, use an ability, or pass." : "No Action or Reaction card you can pay for; you can still use an ability on the table, or pass."}`, options:all, optional:true, passLabel:"Pass Focus"});
-  if (!pick){ coachFightAfter(CF, null); glog("You passed Focus.", {why:"Rule 344.3: the player with Focus may pass it."}); return false; }
+  if (!pick){ coachFightAfter(CF, null); glog("You passed Focus.", {why:"Rule 344.3: the player with Focus may pass it."});
+    // behavior reading (Dec 23): passing a fight you're losing with 2+ runes up says you probably hold no trick that helps here
+    if (!G._sim && !empty && mine <= theirs && readyRunes("me") >= 2){ const R0 = G.players.me.read = G.players.me.read || {}; R0.passLose = G.turnStamp; R0.passLoseN = (R0.passLoseN || 0) + 1; }
+    return false; }
   if (pick.startsWith("f:")) coachFightAfter(CF, null, "other"); else if (pick !== "t:table") coachFightAfter(CF, pick.slice(2));
   if (pick === "t:table"){
     const before = G.log.reduce((n,t) => n + t.items.length, 0);
@@ -9314,6 +9382,9 @@ function scSavedPenalty(side, n, tName){ const P = G.players[side].aiPlan; if (!
 function scSpell(side, x, fromTrash){
   const c = gCard(x.code), S = SPELLS[c.name], ops = scOps(c), p = G.players[side], P = p.aiPlan; if (!S || S.counter) return null;
   if (timingKw(c, "Reaction") && !ops.some(o => ["draw","look-draw","channel","token","ready-runes"].includes(o))) return null; // reactions are kept for the opponent's turn and showdowns
+  /* Ryan, Dec 23: it cast Battle Preparations with no units on the board as "ramp". A pump whose rune refund only comes with Show Off is a
+     fight card: +2 to a unit in a showdown, with a gear shown off so the 2 runes come back. The showdown routines cast it; the main-phase loop doesn't. */
+  if (/If you showed off, ready/i.test(c.text || "") || (/Give a unit \+\d+ :rb_might: this turn/i.test(c.text || "") && timingKw(c, "Reaction"))) return null;
   const D = cdOf(c); let best = null;
   // a spell whose cost is killing one of its own units (Deathgrip, Sacrifice...) is only worth it with a unit that dies anyway (Temporary)
   if (D && D.effects.some(e => e.cost?.kill) && !unitsOf(side).some(u => kw(gCard(u.code), "Temporary"))) return null;
@@ -9454,6 +9525,19 @@ function scCands(side, phase, opt = {}){
   for (const a of scAbilities(side)) cands.push({...a, v:a.v + (a.cost?.e || 0) * SCW.energy - pen(a.cost?.e || 0)});
   try { scCombos(side, cands, phase); } catch(e){ console.error("scCombos", e); }
   if (!opt.coach && phase === "pre" && side === AI) scLookahead(side, cands);
+  /* Attack first (Ryan, Dec 23: Vex had Pyke ready and Hunters' Circle empty, but played Astral Heron to base for 7 and then took the
+     battlefield). If its ready units already take a battlefield without this unit, the unit waits until after the attack: then it can be
+     played onto the battlefield it just took (defending it, with any "played here costs less" discount) and runes stay open longer. */
+  if (!opt.coach && phase === "pre" && side === AI && !G.multi && !aiDesperate(side)){
+    let P0 = null; try { P0 = AIH.laCache?.m?.get("P0") || aiPlan(side); } catch (e) {}
+    const takes = P0 && P0.assign ? [...new Set(Object.values(P0.assign))].map(i => G.bfs[i]).filter(b => b && b.ctrl !== side && !b.units.some(u => isFoe(side, u.ctrl))) : [];
+    if (takes.length) for (const z of cands) if (z.kind === "unit" && !(z.la && z.la.d > 0.5) && !entersReadyT(z.c) && !kw(z.c, "Accelerate")){
+      z.v *= 0.35; z.why = (z.why ? z.why + "; " : "") + `waits: its units already take ${takes.map(b => cnm(b.code)).join(" and ")}, so it plays this after the attack, where it can go onto the battlefield it holds`; z.waitAtk = true; }
+    // and keep the runes for it: cheap plays before the attack mustn't leave the waiting unit unaffordable afterwards
+    const disc = takes.some(b => /first unit or gear they play here on their turn costs :rb_energy_1: less/i.test(gCard(b.code).text || "")) ? 1 : 0;
+    const waiting = cands.filter(z => z.waitAtk && z.v > 0.3), need = waiting.length ? Math.max(...waiting.map(z => Math.max(0, (z.e || 0) - disc))) : 0;
+    if (need) for (const z of cands) if (!z.waitAtk){ const use = z.kind === "hide" ? 1 : (z.e || 0); if (use > 0 && readyR - use < need){ z.v -= SCW.reserve; z.why = (z.why ? z.why + "; " : "") + `keeps ${need} runes for ${waiting[0].c.name} after the attack`; } }
+  }
   return cands.sort((a,b) => b.v - a.v); }
 /* Look ahead (Ryan, Nov 26: "each turn and each move deserves an analysis of the situation"): before attacks, each candidate play
    that changes this turn's fights is tried on a copy of the board and the turn planner re-run (its attacks, your best reply next
@@ -9515,19 +9599,33 @@ function aiReplan(side, trigger){ const p = G.players[side], P = p.aiPlan; if (!
   if (now !== was || sw || (trigger && trigger.force)){ P.role = now; aiWhy(side, "re-plan", {saw:`${trigger ? trigger.txt + "; " : ""}points: it ${me}, you ${you}`, chose:`role ${was}${now !== was ? ` → ${now}` : " (unchanged)"}${sw ? (saveOff ? "; stops saving answers: you're close to winning, so every answer is for now" : "; saves answers for your threats again") : ""}`, rule: now === "defender" ? "ahead by 2+: protect the lead, keep answers for your threats" : now === "aggressor" ? "behind by 2+ or you're close to winning: press, contest your battlefields" : "even race: contest and trade"}); } }
 async function aiScoredMain(side, phase){
   const p = G.players[side]; let guard = 10; const PASS = phase === "post" ? 1 : 0.5;
+  if (p.scStop && p.scStop.ts === G.turnStamp && p.scStop.ph.includes(phase)) return; // a lookahead copy that chose to stop playing cards here
   if (smartActive(side) && !AIH["smart_" + phase]){ AIH["smart_" + phase] = true; if (await smartMain(side, phase)) return; }
   while (guard-- && !G.winner && G.active === side && !gPrompt){
     AIH.scTried = AIH.scTried || new Set();
     const seenL = new Set(); const cands = scCands(side, phase).filter(z => !AIH.scTried.has(scLabel(z)) && !seenL.has(scLabel(z)) && seenL.add(scLabel(z))); const best = cands[0];
     const top = cands.slice(0, 4).map(z => `${scLabel(z)} ${z.v.toFixed(1)}`).join("; ");
     if (!best || best.v < PASS){ G.dbgScored = {turn:G.turnNo, phase, list:cands.slice(0, 8).map(z => ({l:scLabel(z), v:z.v, why:z.why})), stop:true}; aiDbgStep(G.dbgScored); if (cands.length || phase === "pre") aiWhy(side, `scored options (${phase === "pre" ? "before attacks" : "after attacks"}): stop`, {saw: top || "nothing it can play", chose:"stop here", over: best ? `${scLabel(best)} scores ${best.v.toFixed(1)}, below the ${PASS} it needs to beat holding the card` : "", rule:"AI redesign step 3: every legal play is scored; it stops when nothing beats keeping its cards and runes."}); return; }
-    const close = cands[1] && cands[1].v > 0 && best.v - cands[1].v < Math.max(0.6, best.v * 0.12);
+    // decision search: play out its top options and "stop here" through your reply, keep the best end state
+    let pickC = best;
+    if (searchHere(side)){
+      const K = LOOK_K[lookLvl(side)] || 3, top = cands.slice(0, K), ph = phase;
+      // the copy re-runs its turn from the top, so: after a post-attack choice it must not replay the pre-attack plays; "stop" blocks this phase too
+      const vars = top.map(z => ({label:scLabel(z), z, apply: async () => { const zz = scCands(side, ph).find(y => scLabel(y) === scLabel(z)); if (zz) await scExec(side, zz); G.players[side].scStop = {ts:G.turnStamp, ph: ph === "post" ? ["pre"] : []}; }}));
+      vars.push({label:"stop playing cards", stop:true, apply: async () => { G.players[side].scStop = {ts:G.turnStamp, ph: ph === "post" ? ["pre", "post"] : ["pre"]}; }});
+      const L = await lookCompare(side, vars);
+      if (L.out.length > 1){ L.out.sort((a, b) => b.v - a.v); const heur = L.out.find(o => o.label === scLabel(best)), win = L.out[0];
+        const choose = heur && win !== heur && win.v < heur.v + 0.75 ? heur : win;
+        aiWhy(side, `decision search: ${choose.label}`, {saw:`played out ${L.out.length} options${L.reps > 1 ? ` × ${L.reps} guesses of your hand` : ""} through your reply (${L.ms} ms): ${L.out.map(o => `${o.label} ${o.v.toFixed(1)}`).join("; ")}`, chose:choose.label, over: choose === heur ? (win !== heur ? `${win.label} scored only ${(win.v - heur.v).toFixed(1)} more` : "the rest scored lower") : `its quick score's pick, ${scLabel(best)} (${heur ? heur.v.toFixed(1) : "?"})`, rule:"Lookahead decision search: every option played out on copies of the game, scored on points, battlefields, board and cards after your reply."});
+        if (choose.stop){ if (cands.length || phase === "pre") {} break; }
+        pickC = choose.z; } }
+    const close = pickC === best && cands[1] && cands[1].v > 0 && best.v - cands[1].v < Math.max(0.6, best.v * 0.12);
     G.dbgScored = {turn:G.turnNo, phase, list:cands.slice(0, 8).map(z => ({l:scLabel(z), v:z.v, why:z.why})), close}; aiDbgStep(G.dbgScored);
     aiWhy(side, `scored: ${scLabel(best)}${close ? " (close call)" : ""}`, {saw:`options: ${top}`, chose:`${scLabel(best)}: ${best.why}`, over: cands[1] ? `${scLabel(cands[1])} (${cands[1].v.toFixed(1)})${close ? " — close: worth a review" : ""}` : "nothing else",
       rule:"Score = board added + cards gained + 0.4 per energy used + value of what it removes − penalties for breaking a saved answer, dipping under its reaction reserve, or a play effect with no target."});
     if (close){ (G.lowConf = G.lowConf || []).push({turn:G.turnNo, side, a:scLabel(best), b:scLabel(cands[1]), va:best.v, vb:cands[1].v}); }
-    await scExec(side, best);
-    AIH.scTried.add(scLabel(best)); renderGame();
+    await scExec(side, pickC);
+    AIH.scTried.add(scLabel(pickC)); renderGame();
   } }
 // ---------- AI redesign step 5: play coach ----------
 // The same scoring the computer uses rates your card plays at each decision on your turn, from your hand and the board.
@@ -9668,11 +9766,13 @@ async function aiSecondWave(side){
    swaps your hidden cards (hand, deck order, facedown cards) for guesses from your deck's meta lists (it never sees the real ones),
    and plays out several candidate turn plans with the real engine: different game-plan styles and its 2nd/3rd best attack split.
    Hard also plays out your reply turn (you played by the engine's rules). It keeps the plan whose end state scores best, then plays it for real. */
+const readyRunes = side => (G.players[side]?.runes || []).filter(r => !r.ex).length;
 let LOOK_REAL = null;
 const lookLvl = side => +(G.lookSide?.[side] ?? G.look ?? gLook) || 0; // lookSide: per-seat levels for computer-vs-computer test runs
 const lookCands = (styles, ranks) => styles.flatMap(st => ranks.map(rank => ({style:st, rank})));
-const LOOK_CANDS = [[], lookCands([null, "aggro", "control"], [0, 1]), lookCands([null, "aggro", "control"], [0, 1, 2, 3]), lookCands([null, "aggro", "midrange", "control"], [0, 1, 2, 3])];
-const LOOK_REPS = [0, 2, 3, 4], LOOK_TURNS = [0, 2, 2, 3]; // turns: 2 = its turn + your reply; 3 = also its next turn
+// whole-turn style search: off at every level (Dec 23 self-play: it only added noise; the decision search below is what wins games)
+const LOOK_CANDS = [[], [], [], []];
+const LOOK_REPS = [0, 2, 3, 4], LOOK_TURNS = [0, 2, 3, 3]; // turns: 2 = its turn + your reply; 3 = also its next turn (Dec 23 self-play: the deeper horizon is what helped) // turns: 2 = its turn + your reply; 3 = also its next turn
 function lookShuffle(a){ for (let i = a.length - 1; i > 0; i--){ const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; }
 function lookDeterminize(side){
   lookShuffle(G.players[side].deck); // it doesn't know its own draw order either
@@ -9681,13 +9781,23 @@ function lookDeterminize(side){
     const pick = lists.map(L => ({L, c:plnListCounts(L.text).main})).map(o => ({...o, hit:seen.filter(n => o.c[n]).length})).sort((a, b) => b.hit - a.hit)[0];
     let pool = []; if (pick) for (const [n, k] of Object.entries(pick.c)){ const c = findByName(n) || findByName(n.replace(", ", " - ")); if (!c) continue; const left = k - seen.filter(s => s === c.name).length; for (let i = 0; i < left; i++) pool.push(c.code); }
     if (!pool.length) pool = [...F.hand, ...F.deck].map(x => x.code); // no list for that legend: shuffle what's unknown together
-    lookShuffle(pool); let i = 0; const next = () => pool[(i++) % pool.length];
-    F.hand.forEach(x => { x.code = next(); }); F.deck.forEach(x => { x.code = next(); });
+    lookShuffle(pool);
+    /* reading you (Dec 23): reactions and counters are likelier in your hand if you've been ending turns with runes open,
+       less likely if you just passed a fight you were losing with runes up. Cards already used are out of the pool (trash counted above). */
+    const R0 = F.read || {}, isRx = code => { const c = gCard(code); return !!c && (kw(c, "Reaction") || (c.type === "Spell" && /counter/i.test(c.text || ""))); };
+    let wRx = 1; if (R0.openEnd) wRx *= 1 + Math.min(2, 0.5 * R0.openEnd.n); if (R0.passLose && G.turnStamp - R0.passLose <= 1) wRx *= 0.35;
+    const handN = F.hand.length, picked = [], rest = pool.slice();
+    for (let h = 0; h < handN && rest.length; h++){ const ws = rest.map(code => isRx(code) ? wRx : 1), tot = ws.reduce((a, b) => a + b, 0); let x = Math.random() * tot, k = 0; while (k < ws.length - 1 && (x -= ws[k]) > 0) k++; picked.push(rest.splice(k, 1)[0]); }
+    let i = 0; const next = () => rest.length ? rest[(i++) % rest.length] : pool[(i++) % pool.length];
+    F.hand.forEach((x, h) => { x.code = picked[h] || next(); }); F.deck.forEach(x => { x.code = next(); });
     const hidPool = pool.filter(code => kw(gCard(code), "Hidden")); let j = 0;
     (F.hidden || []).forEach(x => { if (hidPool.length) x.code = hidPool[(j++) % hidPool.length]; });
   }
 }
+// end-position weights; lookW (per seat) overrides them in computer-vs-computer tuning runs
+const LW = {pt:10, held:3.5, board:0.45, units:0.25, hand:0.9, runes:0.2, near:25, nearMe:12};
 function lookValue(side){
+  const W = Object.assign({}, LW, G.lookW?.[side] || {});
   const foe = foesOf(side)[0]; if (G.winner) return teamOf(G.winner) === teamOf(side) ? 1000 : -1000;
   const S = G.players[side], F = G.players[foe], mt = u => mightOf(u) || 0;
   const next = G._sim?.next || other(G.active); // who starts the next turn: they score the battlefields they hold right away
@@ -9695,10 +9805,10 @@ function lookValue(side){
   const myBoard = unitsOf(side).reduce((s, u) => s + mt(u), 0), foeBoard = unitsOf(foe).reduce((s, u) => s + mt(u), 0);
   const pS = teamPts(side) + (next === side ? held.length : 0), pF = teamPts(foe) + (next === foe ? fheld.length : 0); // points that are as good as banked
   if (pS >= VS() && next === side) return 900; if (pF >= VS() && next === foe) return -900;
-  let v = 10 * (pS - pF) + 3.5 * ((next === side ? 0 : held.length) - (next === foe ? 0 : fheld.length)) // held but the other side moves first: contested
-    + 0.45 * (myBoard - foeBoard) + 0.25 * (unitsOf(side).length - unitsOf(foe).length) + 0.9 * (S.hand.length - F.hand.length) + 0.2 * (S.runes.length - F.runes.length);
-  if (pF + fheld.length + 1 >= VS()) v -= 25; // you're about a turn from winning
-  if (pS + held.length + 1 >= VS()) v += 12;
+  let v = W.pt * (pS - pF) + W.held * ((next === side ? 0 : held.length) - (next === foe ? 0 : fheld.length)) // held but the other side moves first: contested
+    + W.board * (myBoard - foeBoard) + W.units * (unitsOf(side).length - unitsOf(foe).length) + W.hand * (S.hand.length - F.hand.length) + W.runes * (S.runes.length - F.runes.length);
+  if (pF + fheld.length + 1 >= VS()) v -= W.near; // you're about a turn from winning
+  if (pS + held.length + 1 >= VS()) v += W.nearMe;
   return v;
 }
 async function lookRun(side, turns){
@@ -9736,6 +9846,38 @@ async function lookChoose(side){
   aiWhy(side, `lookahead (${LOOK_NAMES[lvl]})`, {saw:`played out ${res.length} plans ${reps > 1 ? `× ${reps} guesses of your hand ` : ""}${turns > 1 ? "through your reply turn" : "to the end of its turn"} in ${Math.round(performance.now() - t0)} ms: ${res.map(r => `${nm(r.k)} ${r.v.toFixed(1)}`).join("; ")}`,
     chose: nm(pickR.k), over: pickR === best ? (res[1] ? `${nm(res[1].k)} (${res[1].v.toFixed(1)})` : "nothing else") : `${nm(best.k)} scored only ${(best.v - pickR.v).toFixed(1)} more, not enough to change plans`,
     rule:"Lookahead: copies of the game with your hidden cards replaced by guesses from your deck's meta lists; the end state is scored on points, battlefields held, board might, cards and whether you're a turn from winning."});
+}
+/* Decision search (Dec 23). Self-play showed whole-turn style choices barely helped (13–11 vs Easy), so the lookahead now also works at
+   each real decision: its close play choices (including "stop playing cards") and its attack split. Each option is played out on copies
+   of the game (your hidden cards guessed, as above) through the rest of its turn and your reply, then scored with the same end-state score. */
+const LOOK_K = [0, 3, 4, 5]; // options it plays out per decision, by difficulty
+/* Dec 23: in Hard and Expert the simulated you also thinks: inside a copy, your reply turn runs a light search of its own
+   (top 2 options, played out to the end of that turn). So the computer plans against an opponent that searches, not the old engine. */
+function searchHere(side){
+  if (G.multi) return false;
+  if (!G._sim) return lookLvl(side) > 0;
+  return (G._sim.nest || 0) === 0 && (G._sim.lvl || 0) >= 2 && side !== G._sim.side; // one level deep, only for the opponent's reply
+}
+async function lookCompare(side, variants){
+  const nested = !!G._sim, outer = G._sim;
+  const lvl = nested ? 1 : lookLvl(side), reps = nested ? 1 : (LOOK_REPS[lvl] || 1), turns = nested ? 1 : Math.max(2, LOOK_TURNS[lvl] || 2);
+  if (nested) variants = variants.slice(0, 2).concat(variants.filter(v => v.stop)).filter((v, i, a) => a.indexOf(v) === i); // light: top 2 (+ stop)
+  const real = G, sv = {AI, AIH, gAiNow, gSel, gPrompt, auto:window.__AUTOME, nosum:window.__NOSUM}, json = JSON.stringify(Object.assign({}, G, {log:[]}));
+  const out = []; const prevReal = LOOK_REAL; if (!nested) LOOK_REAL = real; const t0 = performance.now();
+  try {
+    window.__AUTOME = true; window.__NOSUM = true;
+    for (const vr of variants){ let tot = 0, n = 0;
+      for (let r = 0; r < reps; r++){
+        G = JSON.parse(json); G._sim = {side, left:turns - 1, lvl, nest: nested ? (outer.nest || 0) + 1 : 0}; G.log = [{label:"sim", items:[]}]; lookDeterminize(side); AI = side; AIH = {};
+        try { let tm; const res = await Promise.race([(async () => { await vr.apply(); if (!G.winner && G.active === side){ AIH = {}; await lookRun(side, turns); } })().then(() => "done"), new Promise(rs => { tm = setTimeout(() => rs("timeout"), 3000); })]); clearTimeout(tm);
+          if (res === "done"){ tot += lookValue(side); n++; } } catch (e) {}
+        G._sim = {side, dead:true};
+      }
+      if (n) out.push({...vr, v:tot / n});
+      if (performance.now() - t0 > (nested ? 1500 : 8000)) break;
+    }
+  } finally { G = real; LOOK_REAL = prevReal; AI = sv.AI; AIH = sv.AIH; gAiNow = sv.gAiNow; gSel = sv.gSel; gPrompt = sv.gPrompt; window.__AUTOME = sv.auto; window.__NOSUM = sv.nosum; }
+  return {out, ms:Math.round(performance.now() - t0), reps};
 }
 async function aiTurn(side = "ai"){
   TR("aiTurn>", side, G.active, !!G.winner);
@@ -9846,6 +9988,14 @@ async function aiTurn(side = "ai"){
      with Rakelstake empty). The engine is the referee on what each split is worth; Claude still decides between close options. */
   if (PLANR && PLANR.smart && !G.multi){ const E1 = aiPlan(side); if (E1 && E1.sc >= PLANR.sc + PLN.pt / 2){
     aiWhy(side, "engine overruled Smart Opponent: attack", {saw:`Claude chose: ${plnTxt(side, PLANR).plan} (${plnReplyTxt(side, PLANR)}; plan ${PLANR.sc.toFixed(1)})`, chose:`${plnTxt(side, E1).plan} (${plnReplyTxt(side, E1)}; plan ${E1.sc.toFixed(1)})`, over:"Claude's attack: it scores half a point or more worse on the planner's own model", rule:"the engine is the referee: a clearly worse attack isn't used"}); PLANR = E1; } }
+  // decision search on the attack: play out its best few splits (and staying home) through your reply, on copies of the game
+  if (PLANR && !PLANR.smart && searchHere(side) && (PLANR.options || 0) > 1){
+    const K = LOOK_K[lookLvl(side)] || 3, p0 = G.players[side], keep = p0.look;
+    const vars = Array.from({length:K}, (_, r) => ({label: r ? `its ${r === 1 ? "2nd" : r === 2 ? "3rd" : (r + 1) + "th"}-best split` : "its best split", rank:r, apply: async () => { G.players[side].look = {...(G.players[side].look || {}), rank:r}; G.players[side].scStop = {ts:G.turnStamp, ph:["pre"]}; }}));
+    const L = await lookCompare(side, vars);
+    if (L.out.length > 1){ L.out.sort((a, b) => b.v - a.v); const heur = L.out.find(o => o.rank === 0), win = L.out[0], choose = heur && win !== heur && win.v < heur.v + 0.75 ? heur : win;
+      if (choose.rank){ p0.look = {...(keep || {}), rank:choose.rank}; const P2 = aiPlan(side); if (P2) PLANR = P2; p0.look = keep ? {...keep} : null; }
+      aiWhy(side, `decision search: attack with ${choose.label}`, {saw:`played out ${L.out.length} attack splits${L.reps > 1 ? ` × ${L.reps} guesses of your hand` : ""} through your reply (${L.ms} ms): ${L.out.map(o => `${o.label} ${o.v.toFixed(1)}`).join("; ")}`, chose:choose.label, over: choose === heur ? (win !== heur ? `${win.label} scored only ${(win.v - heur.v).toFixed(1)} more` : "the others scored lower") : `its quick planner's pick (${heur ? heur.v.toFixed(1) : "?"})`, rule:"Lookahead decision search on the attack."}); } }
   if (PLANR){ const T = plnTxt(side, PLANR), B = PLANR.base;
     aiWhy(side, "turn planner", {saw:`${PLANR.options} ways to send ${PLANR.mob.map(u => cnm(u.code) + " " + mightOf(u, {attacking:true})).join(", ")}; it counts ${PLN.hidPad} might for each hidden card${PLANR.pad0 ? ` and ${PLANR.pad0} for a trick from your open runes` : ""}`,
       chose:`${T.plan}${T.stay ? `; stays at base: ${T.stay}` : ""}. Expected: ${plnReplyTxt(side, PLANR)}.`,
@@ -9955,12 +10105,12 @@ function flagHTML(){
 let gTourn = !!store.get("rbc.tourn", false);
 /* Difficulty = how far ahead it looks (Dec 22). 0: the old engine (scores each play on its own). 1: plays out its candidate turn plans on
    a copy of the game and keeps the best end state. 2: also plays out your most likely reply turn on each copy. 3: more candidate plans. */
-const LOOK_NAMES = ["Easy (no lookahead)", "Normal (plans its turn)", "Hard (plus your reply)", "Expert (wider search)"];
+const LOOK_NAMES = ["Easy (no lookahead)", "Normal (searches its choices)", "Hard (deeper search)", "Expert (widest search)"];
 let gLook = Math.max(0, Math.min(3, +store.get("rbc.look", 1) || 0));
 const tournLocked = () => !!(G && G.tourn && !G.winner);
-function tournRecord(){ const R = {}; gHist.filter(h => h.tourn).forEach(h => { const k = (h.depthName || "Normal"); const o = R[k] = R[k] || {w:0, l:0, by:{}}; const won = h.winner === "me"; won ? o.w++ : o.l++; const L = R[k].by[h.oppLegend] = R[k].by[h.oppLegend] || {w:0, l:0}; won ? L.w++ : L.l++; }); return R; }
+function tournRecord(){ const R = {}; gResults.filter(h => h.tourn).forEach(h => { const k = (h.depthName || "Normal"); const o = R[k] = R[k] || {w:0, l:0, by:{}}; const won = h.winner === "me"; won ? o.w++ : o.l++; const L = R[k].by[h.oppLegend] = R[k].by[h.oppLegend] || {w:0, l:0}; won ? L.w++ : L.l++; }); return R; }
 function tournHTML(){ const R = tournRecord(), ks = Object.keys(R); if (!ks.length) return `<span class="muted">Tournament record: no rated games yet.</span>`;
-  return `<span class="muted">Tournament record (your wins–losses):</span> ` + ks.map(k => { const o = R[k], n = o.w + o.l; return `<span class="conf" title="${esc(Object.entries(o.by).map(([lg, x]) => `${legendName(lg)}: ${x.w}–${x.l}`).join("; "))}">${esc(k)}: ${o.w}–${o.l} (${Math.round(100 * o.w / n)}%)</span>`; }).join(" "); }
+  return `<span class="muted">Tournament record, all games (your wins–losses):</span> ` + ks.map(k => { const o = R[k], n = o.w + o.l; return `<span class="conf" title="${esc(Object.entries(o.by).map(([lg, x]) => `${legendName(lg)}: ${x.w}–${x.l}`).join("; "))}">${esc(k)}: ${o.w}–${o.l} (${Math.round(100 * o.w / n)}%)</span>`; }).join(" "); }
 function legendName(code){ try { const l = legends.find(x => x.code === code); return l ? l.champ + ", " + l.name : (gCard(code)?.name || code); } catch (e) { return code; } }
 function snap(){ gUndo.push(JSON.stringify(G)); if (gUndo.length > 30){ gUndo.shift(); if (gOweSnap >= 0) gOweSnap--; } }
 function gFace(code){ const c = gCard(code); if (!c) return ""; if (c.token) return `<div class="g-token">${esc(c.name)}${c.m!=null?`<b>${c.m}</b>`:""}</div>`; return face(c, {plain:true}); }
@@ -10307,7 +10457,7 @@ function saveHistory(){
     stats:{me:G.stats.me, ai: G.multi ? mergeStats(foesOf("me").map(f => G.stats[f])) : G.stats.ai}, tl:G.stats.tl.concat([Object.assign(tlPoint(G.active), {end:true})]),
     sum:R.sum, adv:R.adv, turns:R.turns, log:G.log, tourn: !!G.tourn, depth: G.look ?? 1, depthName: LOOK_NAMES[G.look ?? 1], smart: !!gSmart.on, smartCalls: gSmart.on ? SMART.calls - (G.smartCalls0 || 0) : 0};
   if (gMatch){ rec.matchScore = {me:matchWins("me"), ai:matchWins("ai")}; rec.matchDone = rec.matchScore.me === 2 || rec.matchScore.ai === 2; }
-  G.histId = rec.id; gHist.push(rec); saveHist();
+  G.histId = rec.id; gHist.push(rec); saveHist(); gResults.push(resultOf(Object.assign({}, rec, {model: gSmart.on ? gSmart.model : null, turnsN: G.turnNo}))); try { store.set(RKEY, gResults); } catch (e) {}
 }
 function pointsChart(tl, h = 150){
   const pts = tl.length ? tl : [{n:0, me:0, ai:0}], W = 600, padL = 30, padB = 22, padT = 10, top = Math.max(RULES.victory, ...pts.map(t => Math.max(t.me, t.ai)));
@@ -10461,7 +10611,7 @@ function sbScore(c, prof){
   if (roles.has("gearkill") && prof.gear >= 5){ s += 1; why.push(`you run ${prof.gear} gear`); }
   return {s, why};
 }
-const ENGINE_BUILD = "2026-12-22a"; // bump with every engine change, so a game log shows which version played it
+const ENGINE_BUILD = "2026-12-23f"; // bump with every engine change, so a game log shows which version played it
 function aiSideboard(base, oppDeck){
   const d = clone(base), prof = oppProfile(oppDeck), swaps = [];
   const sideC = Object.entries(d.side || {}).map(([k,q]) => ({k, q, ...sbScore(gCard(k), prof)})).filter(x => x.s >= 2).sort((a,b) => b.s - a.s);
@@ -10855,7 +11005,7 @@ function matAttr(side){
 function cardImgHTML(c, cls = ""){
   if (!c) return "";
   if (c.token) return `<div class="g-card g-tok ${cls}"><b>${esc(c.name)}</b>${c.m!=null?`<span class="g-tokm">${c.m}</span>`:""}</div>`;
-  const src = c.img ? IMG + c.img + "?accountingTag=RB&w=300" : "";
+  const src = c.img ? cardSrc(c, 300) : "";
   return `<div class="g-card ${cls}" data-code="${c.code}">${src?`<img src="${src}" alt="" loading="lazy" onerror="this.remove()">`:""}<div class="g-cardtxt"><b>${esc(c.name)}</b><span>${c.e!=null?c.e+"⚡ ":""}${c.p?c.p+"◆ ":""}${c.m!=null?c.m+" might":""}</span><small>${esc((c.text||"").replace(/:rb_energy_(\d+):/g,"$1⚡").replace(/:rb_rune_\w+:/g,"◆").replace(/:rb_might:/g," might").replace(/:rb_exhaust:/g,"⟳").replace(/:rb_\w+:/g,"").slice(0,140))}</small></div></div>`;
 }
 /* Group moves (Ryan, Dec 19: "why is it hard to attack with multiple units?"): moving together used to sit behind a unit's menu and only
@@ -11107,7 +11257,7 @@ window.__parseList = (txt) => ({d:parseListText(txt), find:n => !!findByName(n)}
 window.__gset = fn => { fn(G, {gCard, nid, findByName, cards, GUIDES, TOKENS, mightOf, chooseDeflect, hasKw, cnm, locOf, locName}); renderGame(); };
 window.__startTurnRef = () => startTurn; window.__hasKw = (u,k) => hasKw(u,k); window.__setCastFrom = v => { G._castFrom = v; }; window.__legCode = n => (cards.find(c => c.type === "Legend" && c.name === n) || {}).code; window.__spellsT = n => SPELLS[n]; window.__dbg = () => ({autoPay, spendPool, canAfford, LEG2, cnm, legName, aiSideboard, aiPickBf, parseListText, aiDeckOptions, activeDeck, gCard}); window.__mightOf = (u,c) => mightOf(u,c||{}); window.__geng_start = s => startTurn(s); window.__geng_ai = s => aiTurn(s); window.__mullCfg = p => aiMullCfg(p); window.__pbMull = p => pbMullBack(p); window.__chooseBack = (h,c) => chooseBack(h,c); window.__geng_finish = s => finishTurn(s);
 window.__cx = {spellInfo: n => (SPELLS[n] ? {has:true, ai:SPELLS[n].ai ? (SPELLS[n].ai.kind || "set") : null, counter:!!SPELLS[n].counter} : null), cardAttr: CARD_ATTR, planChecks, legListProfile, timingKw, cards, aiDeckOptions: () => aiDeckOptions(), activeDeck, deckCards, byCode, findByName, combosForDeck, cardCostTxt, mullCfg, chooseBack, deckPlanOf, planSide, planBf, isBanned, banSoon, cnm, deckProblems: typeof deckProblems === 'function' ? deckProblems : null};
-window.__geng = {aiTurnT:s => aiTurn(s), loadListT:(c, i) => loadList(c, i), lookChooseT:s => lookChoose(s), covAllT:() => cards.map(c => [c.code, c.name, c.type, engineCoverage(c)]), aiShowdownActT:(s, bi, att) => aiShowdownAct(s, G.bfs[bi], att), aiAmbushHoldT:(s, x) => { AI = s; return aiAmbushHold(s, x); }, castSpellT:(s, id, o) => { AI = s === "me" ? AI : s; return castSpell(s, id, o); }, aiPlanClearT:s => { AI = s; return aiPlanClear(s); }, aiEquipTargetT:(s, gid) => { AI = s; const u = aiEquipTarget(s, G.players[s].gear.find(g => g.id === gid)); return u ? cnm(u.code) : null; }, styleOfT:(c, lean) => aiStyleFor(c, {lean}), canCounterT:(n, sp) => !!SPELLS[n].counter(sp, "me"), aiPlanT:s => { const P = aiPlan(s); return P ? P.mob.map(u => cnm(u.code) + "->" + (P.assign[u.id] ?? "stay")).join(",") : "none"; }, styleForT:c => aiStyleFor(c, null), plnWT:s => plnW(s), dbgRS:s => { AI = s; const p = G.players[s]; return {ir:LEG2.irelia(s), legEx:p.legEx, leg:p.legend, hand:p.hand.map(h => [gCard(h.code).name, SPELLS[gCard(h.code).name]?.pick, SPELLS[gCard(h.code).name]?.any, SPELLS[gCard(h.code).name]?.ai?.n, aiCastable(h)]), boots:p.gear.map(g => [cnm(g.code), g.attachedTo, g.bf, EQUIP[cnm(g.code)]?.kw]), units:unitsOf(s).map(u => [cnm(u.code), u.ex, u.stun, u.noMove]), aff:canAfford(s, 2, 2, [])}; }, aiReadyStrikeT:s => { AI = s; AIH.rstrike = false; return aiReadyStrike(s); }, unitPlayedT:(s,id,d) => unitPlayedInner(s, unitById(id), d), renderT:() => renderGame(), aiShowdownActT:(s,i,a) => aiShowdownAct(s, G.bfs[i], a), aiAbilityWindowT:(s,t,id) => aiAbilityWindow(s,t,unitById(id)), hiddenCleanupT:() => hiddenCleanup(), chooseUnitT:(s,t,l,o) => chooseUnit(s,t,l,o), hideAtT:(s,id,bf) => { const p = G.players[s], i = p.hand.findIndex(x => x.id === id), o = p.hand.splice(i,1)[0]; p.hidden.push({id:o.id, code:o.code, bf, turn:G.turnStamp, turnNo:G.turnNo, legal:G.bfs[bf]?.ctrl === s}); }, kennenStunT:(s,id) => kennenStun(s, unitById(id)), aiSideboardT:(b,o) => aiSideboard(b,o), parseListT:x => parseListText(x), aiDiscardPickT:(s) => aiDiscardPick(s, G.players[s].hand.map(h => ({id:h.id}))), listsT:lg => GUIDES.lists[lg], aiSecondWaveT:s => { AI = s; AIH.wave2 = false; G.players[s].aiAtkDone = true; return aiSecondWave(s); }, validateT:d => validateDeckObj(d), killUnitT:id => killUnit(unitById(id), "test"), killGearT:(s,id) => killGear(G.players[s].gear.find(g => g.id === id), "test"), setExT:(id,v) => setEx(unitById(id), v), mkTokenT:(s,k,w) => mkToken(s,k,w), canChooseT:(s,id) => canChoose(s, unitById(id)), discardOneT:(s,w) => discardOne(s,w), cardPlayedT2:(s,c,f) => cardPlayed(s,c,f), abActsT:(s) => abActs(s), costOfT:(s,c) => costOf(s,c), abActT:(s,id) => abAct(s,id), scoreT:(s,bi,how) => score(s, G.bfs[bi], how), abMovedT:id => abMoved(unitById(id)), legActT:(s,id) => abAct(s,id), dealDmgT:(s,id,n) => dealDmg(s, unitById(id), n, "test"), beginT:s => abBeginPhase(s), aiLoneDefT:s => aiLoneDefense(s), aiDeckOptsT:(ban) => { if (ban){ gOppBan = ban; _aiOpts = null; } return aiDeckOptions(); }, conquerT:(s,bi) => abConquer(s, G.bfs[bi]), drawT:(s,n) => drawCards(s,n,"test"), playUnitT:(s,id,d) => playUnit(s,id,d), hideT:(s,id,bi) => hideCard(s,id,bi), abPlayedT:(s,id) => abPlayed(s, unitById(id), "base", {}), discardOneT:(s,w,p) => discardOne(s,w,p), sbaT:() => sbaDeaths(), combatT:(a,bi) => combat(a, G.bfs[bi]), tableActT:(s,id) => tableAct(s, unitById(id)), channelT:(s,n) => channelRunes(s,n,"test"), holdBfT:(s,bi) => abHold(s, G.bfs[bi]), smartCallT:(s,k,u,tl) => smartCall(s,k,u,tl), showPlanT:s => { const p = aiShowstopperPlan(s); return p ? cnm(p.u.code) + '->' + cnm(p.b.code) : 'none'; }, VST:() => VS(), abEndTurnT:s => abEndTurn(s), moveUnitT:(s,u,d,o) => moveUnit(s,u,d,o||{}), abCostT:(s,c) => abCost(s,c), cardPlayedT:(s,c) => cardPlayed(s,c,"hand"), destWhyT:() => AIH.destWhy, startTurnT:s => startTurn(s), holdDenyOptsT:s => holdDenyOpts(s).map(o => o.txt + ' d=' + o.d.toFixed(1) + ' gain=' + o.gain.toFixed(1) + ' E0=' + o.E0.score.toFixed(1) + ' E1=' + o.E1.score.toFixed(1) + ' r0=' + JSON.stringify(o.E0.reply) + ' r1=' + JSON.stringify(o.E1.reply)), scCandsT:(s, ph) => { AI = s; return scCands(s, ph).map(z => scLabel(z) + ' ' + z.v.toFixed(1) + ' :: ' + z.why); }, setEngine:e => { gEngine = e; }, aiSituation:(...a) => aiSituation(...a), fightOptions:(...a) => fightOptions(...a), planState:(...a) => planState(...a), aiUnitDest:(...a) => aiUnitDest(...a), plnMyDefTrick:(...a) => plnMyDefTrick(...a), aiTableTrickT:(...a) => aiTableTrick(...a), setDebug:(d, j) => { gDebug = d; gJudge = j; }, ask, score, abFight, abEndTurn, engineCheck, smartSet: o => Object.assign(gSmart, o), SMART, smartActive, aiDiscardPick, chooseDeflect, finishTurn, coachMoveEnd, playUnit, playGear, abAct, abActs, aiUseSpells, moveUnit, moveGroup, castSpell, equip, setEx, hideCard, killUnit, unitById, gearPower, abConquer, abHold, mightOf, hasKw, killGear, attachGear, legMainStart, costOf, renderGame, aiTurn: (...a) => aiTurn(...a), aiAmbushPlan, aiSpareRunes, aiFaefolkLure, aiEmpowerUnits, aiDupGearHold, aiFaceDownHold, aiPlan, aiInitDeck, aiTrack, coachSummary, canAfford, plnFoeReply, plnEval, plnMyTrick, plnTrickNow, aiTableTrick, AIHset:(v) => { AIH = v; }, get G(){ return G; }};
+window.__geng = {aiTurnT:s => aiTurn(s), backupT:() => JSON.stringify(snapshotState()), restoreT:s => applyState(JSON.parse(s)), resultsT:() => gResults, smartKeyT:k => { gSmart.key = k; gSmart.on = true; }, setSampleT:ns => { sampleNS = ns; }, smartCallT:(s, k, u, tl) => smartCall(s, k, u, tl), smartTrT:() => smartTransport(), lookDetT:s => lookDeterminize(s), loadListT:(c, i) => loadList(c, i), lookChooseT:s => lookChoose(s), covAllT:() => cards.map(c => [c.code, c.name, c.type, engineCoverage(c)]), aiShowdownActT:(s, bi, att) => aiShowdownAct(s, G.bfs[bi], att), aiAmbushHoldT:(s, x) => { AI = s; return aiAmbushHold(s, x); }, castSpellT:(s, id, o) => { AI = s === "me" ? AI : s; return castSpell(s, id, o); }, aiPlanClearT:s => { AI = s; return aiPlanClear(s); }, aiEquipTargetT:(s, gid) => { AI = s; const u = aiEquipTarget(s, G.players[s].gear.find(g => g.id === gid)); return u ? cnm(u.code) : null; }, styleOfT:(c, lean) => aiStyleFor(c, {lean}), canCounterT:(n, sp) => !!SPELLS[n].counter(sp, "me"), aiPlanT:s => { const P = aiPlan(s); return P ? P.mob.map(u => cnm(u.code) + "->" + (P.assign[u.id] ?? "stay")).join(",") : "none"; }, styleForT:c => aiStyleFor(c, null), plnWT:s => plnW(s), dbgRS:s => { AI = s; const p = G.players[s]; return {ir:LEG2.irelia(s), legEx:p.legEx, leg:p.legend, hand:p.hand.map(h => [gCard(h.code).name, SPELLS[gCard(h.code).name]?.pick, SPELLS[gCard(h.code).name]?.any, SPELLS[gCard(h.code).name]?.ai?.n, aiCastable(h)]), boots:p.gear.map(g => [cnm(g.code), g.attachedTo, g.bf, EQUIP[cnm(g.code)]?.kw]), units:unitsOf(s).map(u => [cnm(u.code), u.ex, u.stun, u.noMove]), aff:canAfford(s, 2, 2, [])}; }, aiReadyStrikeT:s => { AI = s; AIH.rstrike = false; return aiReadyStrike(s); }, unitPlayedT:(s,id,d) => unitPlayedInner(s, unitById(id), d), renderT:() => renderGame(), aiShowdownActT:(s,i,a) => aiShowdownAct(s, G.bfs[i], a), aiAbilityWindowT:(s,t,id) => aiAbilityWindow(s,t,unitById(id)), hiddenCleanupT:() => hiddenCleanup(), chooseUnitT:(s,t,l,o) => chooseUnit(s,t,l,o), hideAtT:(s,id,bf) => { const p = G.players[s], i = p.hand.findIndex(x => x.id === id), o = p.hand.splice(i,1)[0]; p.hidden.push({id:o.id, code:o.code, bf, turn:G.turnStamp, turnNo:G.turnNo, legal:G.bfs[bf]?.ctrl === s}); }, kennenStunT:(s,id) => kennenStun(s, unitById(id)), aiSideboardT:(b,o) => aiSideboard(b,o), parseListT:x => parseListText(x), aiDiscardPickT:(s) => aiDiscardPick(s, G.players[s].hand.map(h => ({id:h.id}))), listsT:lg => GUIDES.lists[lg], aiSecondWaveT:s => { AI = s; AIH.wave2 = false; G.players[s].aiAtkDone = true; return aiSecondWave(s); }, validateT:d => validateDeckObj(d), killUnitT:id => killUnit(unitById(id), "test"), killGearT:(s,id) => killGear(G.players[s].gear.find(g => g.id === id), "test"), setExT:(id,v) => setEx(unitById(id), v), mkTokenT:(s,k,w) => mkToken(s,k,w), canChooseT:(s,id) => canChoose(s, unitById(id)), discardOneT:(s,w) => discardOne(s,w), cardPlayedT2:(s,c,f) => cardPlayed(s,c,f), abActsT:(s) => abActs(s), costOfT:(s,c) => costOf(s,c), abActT:(s,id) => abAct(s,id), scoreT:(s,bi,how) => score(s, G.bfs[bi], how), abMovedT:id => abMoved(unitById(id)), legActT:(s,id) => abAct(s,id), dealDmgT:(s,id,n) => dealDmg(s, unitById(id), n, "test"), beginT:s => abBeginPhase(s), aiLoneDefT:s => aiLoneDefense(s), aiDeckOptsT:(ban) => { if (ban){ gOppBan = ban; _aiOpts = null; } return aiDeckOptions(); }, conquerT:(s,bi) => abConquer(s, G.bfs[bi]), drawT:(s,n) => drawCards(s,n,"test"), playUnitT:(s,id,d) => playUnit(s,id,d), hideT:(s,id,bi) => hideCard(s,id,bi), abPlayedT:(s,id) => abPlayed(s, unitById(id), "base", {}), discardOneT:(s,w,p) => discardOne(s,w,p), sbaT:() => sbaDeaths(), combatT:(a,bi) => combat(a, G.bfs[bi]), tableActT:(s,id) => tableAct(s, unitById(id)), channelT:(s,n) => channelRunes(s,n,"test"), holdBfT:(s,bi) => abHold(s, G.bfs[bi]), smartCallT:(s,k,u,tl) => smartCall(s,k,u,tl), showPlanT:s => { const p = aiShowstopperPlan(s); return p ? cnm(p.u.code) + '->' + cnm(p.b.code) : 'none'; }, VST:() => VS(), abEndTurnT:s => abEndTurn(s), moveUnitT:(s,u,d,o) => moveUnit(s,u,d,o||{}), abCostT:(s,c) => abCost(s,c), cardPlayedT:(s,c) => cardPlayed(s,c,"hand"), destWhyT:() => AIH.destWhy, startTurnT:s => startTurn(s), holdDenyOptsT:s => holdDenyOpts(s).map(o => o.txt + ' d=' + o.d.toFixed(1) + ' gain=' + o.gain.toFixed(1) + ' E0=' + o.E0.score.toFixed(1) + ' E1=' + o.E1.score.toFixed(1) + ' r0=' + JSON.stringify(o.E0.reply) + ' r1=' + JSON.stringify(o.E1.reply)), scCandsT:(s, ph) => { AI = s; return scCands(s, ph).map(z => scLabel(z) + ' ' + z.v.toFixed(1) + ' :: ' + z.why); }, setEngine:e => { gEngine = e; }, aiSituation:(...a) => aiSituation(...a), fightOptions:(...a) => fightOptions(...a), planState:(...a) => planState(...a), aiUnitDest:(...a) => aiUnitDest(...a), plnMyDefTrick:(...a) => plnMyDefTrick(...a), aiTableTrickT:(...a) => aiTableTrick(...a), setDebug:(d, j) => { gDebug = d; gJudge = j; }, ask, score, abFight, abEndTurn, engineCheck, smartSet: o => Object.assign(gSmart, o), SMART, smartActive, aiDiscardPick, chooseDeflect, finishTurn, coachMoveEnd, playUnit, playGear, abAct, abActs, aiUseSpells, moveUnit, moveGroup, castSpell, equip, setEx, hideCard, killUnit, unitById, gearPower, abConquer, abHold, mightOf, hasKw, killGear, attachGear, legMainStart, costOf, renderGame, aiTurn: (...a) => aiTurn(...a), aiAmbushPlan, aiSpareRunes, aiFaefolkLure, aiEmpowerUnits, aiDupGearHold, aiFaceDownHold, aiPlan, aiInitDeck, aiTrack, coachSummary, canAfford, plnFoeReply, plnEval, plnMyTrick, plnTrickNow, aiTableTrick, AIHset:(v) => { AIH = v; }, get G(){ return G; }};
 window.__gstate = () => JSON.parse(JSON.stringify({bfs:G.bfs.map(b => ({n:cnm(b.code), ctrl:b.ctrl, ss:b.ssTurn, units:b.units.map(u => cnm(u.code)+"/"+u.ctrl)})), stamp:G.turnStamp}));
 window.__gdbg = () => ({busy:gBusy, prompt:gPrompt?{t:gPrompt.title,n:gPrompt.options.length,opt:!!gPrompt.optional}:null, active:G?.active, phase:G?.phase, owe:G?.players?.me?.owe||null});
 
