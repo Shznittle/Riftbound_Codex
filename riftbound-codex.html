@@ -7378,10 +7378,10 @@ async function chooseTargets(side, c, forced){
   }
   if (S.pick === "swap"){
     const bfs = G.bfs.filter(b => b.units.length >= 2 && (G._hidBf == null || b.idx === G._hidBf)); if (!bfs.length) return {none:true};
-    const bfPick = bfs.length === 1 ? String(bfs[0].idx) : await ask(side, {title:"Switcheroo: which battlefield?", options:bfs.map(b => ({id:String(b.idx), label:cnm(b.code)})), ai:o => o[0].id});
+    const bfPick = bfs.length === 1 ? String(bfs[0].idx) : await ask(side, {title:"Switcheroo: which battlefield?", options:bfs.map(b => ({id:String(b.idx), label:cnm(b.code)})), ai:o => (G._swapPick && o.find(x => x.id === String(G._swapPick.bf))?.id) || (G.combatAt != null && o.find(x => x.id === String(G.combatAt))?.id) || o[0].id});
     const b = G.bfs[+bfPick];
-    const a = await ask(side, {title:"Switcheroo: first unit", options:b.units.map(u => ({id:u.id, label:label(u)})), ai:() => b.units.filter(u=>u.ctrl===side).sort((x,y)=>mightOf(x)-mightOf(y))[0]?.id});
-    const bb = await ask(side, {title:"Switcheroo: second unit", options:b.units.filter(u => u.id !== a).map(u => ({id:u.id, label:label(u)})), ai:() => b.units.filter(u=>u.ctrl!==side).sort((x,y)=>mightOf(y)-mightOf(x))[0]?.id});
+    const a = await ask(side, {title:"Switcheroo: first unit", options:b.units.map(u => ({id:u.id, label:label(u)})), ai:() => (G._swapPick && b.units.some(u => u.id === G._swapPick.a) ? G._swapPick.a : b.units.filter(u=>u.ctrl===side).sort((x,y)=>mightOf(x)-mightOf(y))[0]?.id)});
+    const bb = await ask(side, {title:"Switcheroo: second unit", options:b.units.filter(u => u.id !== a).map(u => ({id:u.id, label:label(u)})), ai:() => (G._swapPick && b.units.some(u => u.id === G._swapPick.b) ? G._swapPick.b : b.units.filter(u=>u.ctrl!==side).sort((x,y)=>mightOf(y)-mightOf(x))[0]?.id)});
     if (!a || !bb) return null; const ua = unitById(a), ub = unitById(bb);
     return {a, b:bb, targetsSide: ua.ctrl !== side ? ua.ctrl : (ub.ctrl !== side ? ub.ctrl : side), deflect:chooseDeflect(ua, side) + chooseDeflect(ub, side)};
   }
@@ -8022,7 +8022,7 @@ async function aiShowdownAct(side, b, att){
     const losing0 = att === side ? myM <= thM : thM >= myM; // a tie kills everyone there, so a defender facing equal might is losing the battlefield too
     if (losing0 && pbUses(side, "c28") && await aiPossessAttacker(side, b, att)) return true;
     const lostHold = G.active === side && !G.multi && teamPts(foesOf(side)[0]) + G.bfs.filter(x => x.ctrl && isFoe(side, x.ctrl)).length >= VS(); // you win at your next turn by holding
-    if (losing0 && (pbUses(side, "c8") || lostHold) && await aiSwitcheroo(side, b, lostHold)) return true;
+    if (losing0 && await aiSwitcheroo(side, b, lostHold, att)) return true;
     const losing = losing0; // attackers need more might; defenders need to survive or trade
     if (!losing && att === side){ // already winning its own attack: an Ambush unit with a "When I attack" ability still joins (it's an attacker, so the ability fires; RiftJudge #10437) and adds a body to the battlefield it's taking
       const amb = p.hand.filter(h => { const c = gCard(h.code); return c.type === "Unit" && kw(c, "Ambush") && /When I attack/i.test(c.text || "") && aiCastable(h); }).sort((x,y) => (gCard(y.code).m||0) - (gCard(x.code).m||0))[0];
@@ -8515,16 +8515,31 @@ async function aiHide(side){
     await pace(`hides a card facedown at ${cnm(b.code)}.`); await hideCard(side, x.id, b.idx, "auto"); hid++; renderGame();
   }
 }
-async function aiSwitcheroo(side, b, lastDitch){
-  // c8: in a showdown, swap a small friendly unit's might with the biggest enemy here
-  const p = G.players[side];
-  const card = p.hand.find(x => cnm(x.code) === "Switcheroo" && aiCastable(x)) || p.hidden.find(h => cnm(h.code) === "Switcheroo" && flipOK(h) && h.bf === b.idx);
+async function aiSwitcheroo(side, b, lastDitch, att){
+  /* Ryan, Dec 24: defending Targon's Peak with Pyke (5) against Astral Heron (14), it held a hidden Switcheroo and passed. Swapping
+     their might wins that fight outright. Switcheroo is checked in every showdown it's losing (any deck, from hand or hidden here),
+     and the swap it picks is the pair that actually turns the fight, not just the smallest and biggest. */
+  const p = G.players[side]; if (silenced(side)) return false;
+  const card = p.hidden.find(h => cnm(h.code) === "Switcheroo" && flipOK(h) && h.bf === b.idx) || p.hand.find(x => cnm(x.code) === "Switcheroo" && aiCastable(x));
   if (!card) return false;
-  const mine = b.units.filter(u => u.ctrl === side).sort((x,y) => mightOf(x) - mightOf(y))[0], theirs = b.units.filter(u => isFoe(side, u.ctrl)).sort((x,y) => mightOf(y) - mightOf(x))[0];
-  if (!mine || !theirs || mightOf(theirs) - mightOf(mine) < (lastDitch ? 1 : 3)) return false;
-  if (lastDitch && !pbUses(side, "c8")) aiWhy(side, `last-ditch: Switcheroo at ${cnm(b.code)}`, {saw:"you win at your next turn by holding, and this fight is being lost", chose:`swap ${cnm(mine.code)} (${mightOf(mine)}) with ${cnm(theirs.code)} (${mightOf(theirs)}): the closest it can get`, over:"keeping it for a later turn that won't come", rule:"last-ditch: when the game is lost anyway, it still plays its best try"});
-  else aiPb(side, "c8", "Switcheroo:", {chose:`swap ${cnm(mine.code)} (${mightOf(mine)}) with ${cnm(theirs.code)} (${mightOf(theirs)})`});
-  await pace(`casts Switcheroo at ${cnm(b.code)}: ${cnm(mine.code)} and ${cnm(theirs.code)} swap might.`, card.code); await castSpell(side, card.id, {mode:"auto"}); renderGame(); return true;
+  if (att == null) att = G.active;
+  const ctx = u => ({defending: u.ctrl !== att, attacking: u.ctrl === att, bf:b});
+  const m = showdownMight(b, att), myM = att === side ? m.a : m.d, thM = att === side ? m.d : m.a;
+  const mine = b.units.filter(u => u.ctrl === side), theirs = b.units.filter(u => isFoe(side, u.ctrl) && canChoose(side, u) && deflectOK(side, u));
+  let best = null;
+  for (const a of mine) for (const t2 of theirs){ const d = mightOf(t2, ctx(t2)) - mightOf(a, ctx(a)); if (d <= 0) continue;
+    const my2 = myM + d, th2 = thM - d; const score = (my2 > th2 ? 100 : my2 === th2 ? 40 : 0) + d - (chooseDeflect(t2, side) ? 2 : 0);
+    if (!best || score > best.score) best = {a, t:t2, d, my2, th2, score}; }
+  if (!best) return false;
+  const wins = best.my2 > best.th2, ties = best.my2 === best.th2;
+  const tieOK = att !== side && theirs.reduce((s2,u) => s2 + plnVal(u), 0) >= mine.reduce((s2,u) => s2 + plnVal(u), 0);
+  const hiddenHere = card.bf === b.idx && p.hidden.includes(card), losingBfAnyway = hiddenHere && att !== side && b.ctrl === side;
+  if (!(wins || (ties && (tieOK || losingBfAnyway)) || (lastDitch && best.d > 0))) return false;
+  aiWhy(side, `Switcheroo at ${cnm(b.code)}${hiddenHere ? " (flipped from hidden)" : ""}`, {saw:`its ${myM} might vs your ${thM} at ${cnm(b.code)}: it's losing the fight`, chose:`swap ${cnm(best.a.code)} (${mightOf(best.a, ctx(best.a))}) with your ${cnm(best.t.code)} (${mightOf(best.t, ctx(best.t))}): ${best.my2} vs ${best.th2}, so it ${wins ? "wins the fight" : ties ? "ties it (everyone there dies)" : "gets as close as it can"}`, over:"passing: it would lose the fight", rule:"Switcheroo swaps the might of two units at the same battlefield; hidden, it's played for 0 energy as a Reaction"});
+  await pace(`${hiddenHere ? "flips its hidden" : "casts"} Switcheroo at ${cnm(b.code)}: ${cnm(best.a.code)} and your ${cnm(best.t.code)} swap might.`, card.code);
+  G._swapPick = {bf:b.idx, a:best.a.id, b:best.t.id};
+  try { await castSpell(side, card.id, {mode:"auto"}); } finally { G._swapPick = null; }
+  renderGame(); return true;
 }
 async function aiPossessAttacker(side, b, att){
   // c28: steal the biggest attacker during their showdown
@@ -10668,7 +10683,7 @@ function sbScore(c, prof){
   if (roles.has("gearkill") && prof.gear >= 5){ s += 1; why.push(`you run ${prof.gear} gear`); }
   return {s, why};
 }
-const ENGINE_BUILD = "2026-12-24b"; // bump with every engine change, so a game log shows which version played it
+const ENGINE_BUILD = "2026-12-24c"; // bump with every engine change, so a game log shows which version played it
 function aiSideboard(base, oppDeck){
   const d = clone(base), prof = oppProfile(oppDeck), swaps = [];
   const sideC = Object.entries(d.side || {}).map(([k,q]) => ({k, q, ...sbScore(gCard(k), prof)})).filter(x => x.s >= 2).sort((a,b) => b.s - a.s);
