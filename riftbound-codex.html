@@ -7250,7 +7250,11 @@ Choose with the tool.`;
   if (bad.length && !plays.length){ aiWhy(side, "Smart Opponent: answer not usable", {saw:smartReason(o), chose:"the built-in engine decides this phase", over:`ids not on the list: ${bad.join(", ")}`, rule:"the engine is the referee: only listed options are accepted"}); return false; }
   { const top = cands[0]; if (top && top.decisive && !plays.includes("p1")){ plays.unshift("p1"); aiWhy(side, "engine overruled Smart Opponent", {saw:`${scLabel(top)}: ${top.why}`, chose:`${scLabel(top)} first`, over:`Smart Opponent's plays (${plays.slice(1).map(id => ids.find(z => z.id === id).lbl).join(", ") || "none"}): its look-ahead says this play decides the game`, rule:"the engine is the referee: a play that turns a lost game around (or wins it) isn't skipped"}); } }
   if (SIM){ const firstL = plays.length ? ids.find(z => z.id === plays[0]).lbl : "stop playing cards", fv = SIM.v.get(firstL), bv = SIM.best;
-    if (fv != null && bv && bv.label !== firstL && bv.v - fv >= 1.5){
+    /* Ryan's Dec 29 game 3: every option played out as a loss (-925 vs -1000), the engine overruled Claude's Astral Heron and sat on
+       5 runes. When every line loses in most guesses, the play-outs can't tell the options apart: Claude's plan stands. */
+    const lostAll = bv && bv.v <= -500;
+    if (lostAll && fv != null && bv.label !== firstL) aiWhy(side, "decision search: every option loses", {saw:`played out: ${SIM.L.out.slice().sort((a, b) => b.v - a.v).map(z => `${z.label} ${z.v.toFixed(0)}`).join("; ")}`, chose:"keeps Claude's plan", over:"overruling it: when every line loses in most guesses of your hand, the play-outs can't tell the options apart", rule:"decision search: only overrule between options that can still win"});
+    if (!lostAll && fv != null && bv && bv.label !== firstL && bv.v - fv >= 1.5){
       aiWhy(side, "engine overruled Smart Opponent: play", {saw:`played out on copies of the game (${SIM.L.ms} ms, ${SIM.L.reps} guesses of your hand): ${SIM.L.out.slice().sort((a, b) => b.v - a.v).map(z => `${z.label} ${z.v.toFixed(1)}`).join("; ")}`, chose: bv.stop ? "plays nothing more this phase" : bv.label, over:`Claude's ${plays.length ? firstL : "no plays"} (${fv.toFixed(1)}): it came out clearly worse`, rule:"the engine is the referee: a play that comes out clearly worse when played out isn't used"});
       plays.length = 0; if (!bv.stop){ const bi = ids.find(z => z.lbl === bv.label); if (bi) plays.push(bi.id); } } }
   aiWhy(side, `Smart Opponent (${phase === "pre" ? "before attacks" : "after attacks"})`, {saw:smartReason(o) || "(no reason given)", chose:`${plays.length ? plays.map(id => ids.find(z => z.id === id).lbl).join(", then ") : "no plays"}${A ? `; attack: ${atk ? atk.txt : "not chosen (the turn planner decides)"}` : ""}`,
@@ -9679,7 +9683,7 @@ async function aiHoldDeny(side){
     if (searchHere(side) && !best.E0.reply?.win){ try {
       const L = await lookCompare(side, [{label:"deny", apply: async () => { const xx = G.players[side].hand.find(h => h.id === x.id); if (xx) await castSpell(side, xx.id, {mode:"auto", target:u.id}); }}, {label:"keep the cards", stop:true, apply: async () => { AIH.denySkip = G.turnStamp; }}]);
       const dv = L.out.find(z => z.label === "deny"), kv = L.out.find(z => z.label !== "deny");
-      if (dv && kv && kv.v >= dv.v + 0.75){ aiWhy(side, `hold denial: played out, not worth it`, {saw:`${best.txt}: played out on copies (${L.ms} ms) it scored ${dv.v.toFixed(1)} vs ${kv.v.toFixed(1)} for keeping the cards`, chose:"keeps the cards", over:"the denial: what it gives up (its own units, holds, hidden cards) costs more than your point", rule:"decision search on hold denial"}); return; } } catch (e) { console.error("deny sim", e); } }
+      if (dv && kv && kv.v > -500 && kv.v >= dv.v + 0.75){ aiWhy(side, `hold denial: played out, not worth it`, {saw:`${best.txt}: played out on copies (${L.ms} ms) it scored ${dv.v.toFixed(1)} vs ${kv.v.toFixed(1)} for keeping the cards`, chose:"keeps the cards", over:"the denial: what it gives up (its own units, holds, hidden cards) costs more than your point", rule:"decision search on hold denial"}); return; } } catch (e) { console.error("deny sim", e); } }
     aiWhy(side, `deny ${cnm(best.b.code)}`, {saw:`you hold ${cnm(best.b.code)} with ${best.b.units.filter(v => isFoe(side, v.ctrl)).map(v => cnm(v.code)).join(" and ")}: it scores for you at your next turn`, chose:best.txt, over:`keeping the card${best.C.length > 1 ? "s" : ""} (plan ${best.d >= 0 ? "+" : ""}${best.d.toFixed(1)}, net ${best.gain >= 0 ? "+" : ""}${best.gain.toFixed(1)} after the cards and runes)`, rule:"hold denial: a battlefield with none of your units is uncontrolled and scores nothing (rule 322.4)"});
     await pace(`casts ${cnm(x.code)} on ${whose(u.ctrl)} ${cnm(u.code)} so ${cnm(best.b.code)} doesn't score for you.`, x.code);
     await castSpell(side, x.id, {mode:"auto", target:u.id}); renderGame(); } }
@@ -9694,7 +9698,7 @@ function plnTxt(side, P){
 function plnReplyTxt(side, P){
   if (P.win) return "it wins this turn";
   const r = P.reply; const you = foesOf(side).length === 1 && foesOf(side)[0] === "me" ? "you" : "the opponent";
-  if (r.win) return `${you} could still win next turn${r.spare != null && r.spare < 99 ? ` (with about ${r.spare} might to spare)` : ""}`;
+  if (r.win) return `${you} could still win next turn${r.spare != null && r.spare < 99 ? ` (with about ${Math.round(r.spare)} might to spare)` : ""}`;
   const tk = r.conq.length ? `taking ${r.conq.map(i => cnm(G.bfs[i].code)).join(" and ")}` : "";
   return `${you} could score ${r.gain} next turn${tk ? ` (${tk}${r.gain < r.conq.length ? "; a conquest can't be the final point unless every battlefield is scored that turn" : ""})` : ""}; it would keep ${P.keep} battlefield${P.keep===1?"":"s"}`;
 }
@@ -9973,7 +9977,7 @@ async function aiScoredMain(side, phase){
       vars.push({label:"stop playing cards", stop:true, apply: async () => { G.players[side].scStop = {ts:G.turnStamp, ph: ph === "post" ? ["pre", "post"] : ["pre"]}; }});
       const L = await lookCompare(side, vars);
       if (L.out.length > 1){ L.out.sort((a, b) => b.v - a.v); const heur = L.out.find(o => o.label === scLabel(best)), win = L.out[0];
-        const choose = heur && win !== heur && win.v < heur.v + 0.75 ? heur : win;
+        const choose = heur && win !== heur && (win.v < heur.v + 0.75 || win.v <= -500) ? heur : win; // every line lost: the play-outs can't separate them
         aiWhy(side, `decision search: ${choose.label}`, {saw:`played out ${L.out.length} options${L.reps > 1 ? ` × ${L.reps} guesses of your hand` : ""} through your reply (${L.ms} ms): ${L.out.map(o => `${o.label} ${o.v.toFixed(1)}`).join("; ")}`, chose:choose.label, over: choose === heur ? (win !== heur ? `${win.label} scored only ${(win.v - heur.v).toFixed(1)} more` : "the rest scored lower") : `its quick score's pick, ${scLabel(best)} (${heur ? heur.v.toFixed(1) : "?"})`, rule:"Lookahead decision search: every option played out on copies of the game, scored on points, battlefields, board and cards after your reply."});
         if (choose.stop){ if (cands.length || phase === "pre") {} break; }
         pickC = choose.z; } }
@@ -10978,7 +10982,7 @@ function sbScore(c, prof){
   if (roles.has("gearkill") && prof.gear >= 5){ s += 1; why.push(`you run ${prof.gear} gear`); }
   return {s, why};
 }
-const ENGINE_BUILD = "2026-12-28d"; // bump with every engine change, so a game log shows which version played it
+const ENGINE_BUILD = "2026-12-29b"; // bump with every engine change, so a game log shows which version played it
 function aiSideboard(base, oppDeck){
   const d = clone(base), prof = oppProfile(oppDeck), swaps = [];
   const sideC = Object.entries(d.side || {}).map(([k,q]) => ({k, q, ...sbScore(gCard(k), prof)})).filter(x => x.s >= 2).sort((a,b) => b.s - a.s);
